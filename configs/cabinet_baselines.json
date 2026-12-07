@@ -40,21 +40,21 @@
   "peer_groups": {
     "east-cbd::CV-400Pro": {
       "peers": [
-        {"cabinet_id": "00418", "temp_c": 2.3, "humidity_pct": 63.5, "fresh": true},
-        {"cabinet_id": "00420", "temp_c": 2.6, "humidity_pct": 65.0, "fresh": true},
-        {"cabinet_id": "00421", "temp_c": 2.2, "humidity_pct": 62.8, "fresh": true}
+        {"cabinet_id": "00418", "temp_c": 2.3, "humidity_pct": 63.5, "fresh": true, "online": true},
+        {"cabinet_id": "00420", "temp_c": 2.6, "humidity_pct": 65.0, "fresh": true, "online": true},
+        {"cabinet_id": "00421", "temp_c": 2.2, "humidity_pct": 62.8, "fresh": true, "online": true}
       ]
     },
     "tech-park::CV-520Dual": {
       "peers": [
-        {"cabinet_id": "00714", "temp_c": 3.5, "humidity_pct": 57.5, "fresh": true},
-        {"cabinet_id": "00716", "temp_c": 3.9, "humidity_pct": 59.0, "fresh": true}
+        {"cabinet_id": "00714", "temp_c": 3.5, "humidity_pct": 57.5, "fresh": true, "online": true},
+        {"cabinet_id": "00716", "temp_c": 3.9, "humidity_pct": 59.0, "fresh": true, "online": true}
       ]
     },
     "hub-south::CV-Ice200": {
       "peers": [
-        {"cabinet_id": "00081", "temp_c": -18.0, "humidity_pct": 44.0, "fresh": true},
-        {"cabinet_id": "00083", "temp_c": -18.5, "humidity_pct": 46.2, "fresh": true}
+        {"cabinet_id": "00081", "temp_c": -18.0, "humidity_pct": 44.0, "fresh": true, "online": true},
+        {"cabinet_id": "00083", "temp_c": -18.5, "humidity_pct": 46.2, "fresh": true, "online": true}
       ]
     }
   }

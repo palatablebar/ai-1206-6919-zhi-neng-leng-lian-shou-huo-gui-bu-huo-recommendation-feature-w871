@@ -2,6 +2,7 @@
 
 from .contracts import (
     OutagePolicyConfig,
+    PeerAggregate,
     PeerProbeSample,
     ProbeResolutionResult,
     StoreBaselineRecord,
@@ -10,6 +11,7 @@ from .service import SensorOutageMux
 
 __all__ = [
     "OutagePolicyConfig",
+    "PeerAggregate",
     "PeerProbeSample",
     "ProbeResolutionResult",
     "SensorOutageMux",

@@ -182,17 +182,67 @@ class ColdVendingFeaturePipeline:
             logits.append(round(1.6 * scarcity + 0.9 * velocity + 0.3 * abs(slot.temp_delta_c), 6))
         return tuple(logits)
 
+    @staticmethod
+    def _restock_decision(probe_res: Any) -> tuple[str, bool]:
+        """Map probe resolution outcome to a store-facing restock disposition.
+
+        - ``restock_ready``: healthy probe, or trustworthy peer/baseline estimate.
+        - ``peer_review_hold``: peer average exists but dispersion/coverage fails the gate,
+          so acting on it could replenish the wrong cabinet; held out of normal ranking.
+        - ``manual_inspection_pending``: neither temperature nor humidity can be estimated;
+          the cabinet is pending inspection and never enters normal restock ranking.
+        """
+        if probe_res.fallback_tier == 0 or probe_res.resolved_temp_c is None:
+            return "manual_inspection_pending", False
+        if probe_res.fallback_tier == 2 and not probe_res.peer_estimate_trustworthy:
+            return "peer_review_hold", False
+        return "restock_ready", True
+
     def extract_restock_frames(
         self,
         events: Sequence[Mapping[str, Any]],
         cutoff_ts: Any,
         record_audit: bool = True,
+        peer_group_overrides: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     ) -> dict[str, Any]:
-        """Execute full extraction pipeline across guard, bridge, outage mux, Welford, pack, and audit."""
+        """Execute full extraction pipeline across guard, bridge, outage mux, Welford, pack, and audit.
+
+        ``peer_group_overrides`` optionally replaces same-zone/same-model peer snapshots for
+        the duration of this call (scenario fixtures, online/offline flips). Cached peer
+        aggregates are voided on swap and restored afterwards, so the standing mux state and
+        its active policy binding remain intact.
+        """
         active = self.vault.get_active_policy()
         if active is None:
             active = self.vault.ensure_initialized(self._initial_policy)
 
+        override_applied = False
+        original_peer_groups: dict[str, tuple] | None = None
+        if peer_group_overrides:
+            original_peer_groups = dict(self.outage_mux._peer_groups)  # noqa: SLF001
+            parsed = self.outage_mux.parse_peer_group_overrides(peer_group_overrides)
+            merged = {**original_peer_groups, **parsed}
+            self.outage_mux.replace_peer_groups(merged)
+            override_applied = True
+
+        try:
+            return self._extract_restock_frames_locked(
+                events=events,
+                cutoff_ts=cutoff_ts,
+                record_audit=record_audit,
+                active=active,
+            )
+        finally:
+            if override_applied and original_peer_groups is not None:
+                self.outage_mux.replace_peer_groups(original_peer_groups)
+
+    def _extract_restock_frames_locked(
+        self,
+        events: Sequence[Mapping[str, Any]],
+        cutoff_ts: Any,
+        record_audit: bool,
+        active: Any,
+    ) -> dict[str, Any]:
         guard_summary = self.stream_guard.filter_stream(events, cutoff_ts)
         latest_records = guard_summary.latest_by_cabinet()
 
@@ -239,16 +289,7 @@ class ColdVendingFeaturePipeline:
                 if probe_res.resolved_temp_c is None
                 else round(probe_res.resolved_temp_c - target_temp, 6)
             )
-            logits = self._build_slot_logits(rec)
-            pack_inputs.append(
-                CabinetShelfInput(
-                    cabinet_id=rec.cabinet_id,
-                    shelf_rows=welford_vec.standardized_matrix,
-                    slot_urgency_logits=logits,
-                    probe_confidence=probe_res.confidence,
-                    temp_deviation_c=temp_dev,
-                )
-            )
+            restock_status, restock_eligible = self._restock_decision(probe_res)
             frame_id = f"frm-{rec.cabinet_id}-{uuid.uuid4().hex[:8]}"
             trunc_count = truncated_per_cab.get(rec.cabinet_id, 0)
             fallback_reason = ",".join(probe_res.reason_codes)
@@ -275,12 +316,32 @@ class ColdVendingFeaturePipeline:
                 "probe_confidence": probe_res.confidence,
                 "ood_rejected": probe_res.ood_rejected,
                 "probe_reasons": list(probe_res.reason_codes),
+                "peer_estimate_trustworthy": probe_res.peer_estimate_trustworthy,
+                "qualified_peer_count": probe_res.qualified_peer_count,
+                "excluded_peer_count": probe_res.excluded_peer_count,
+                "peer_temp_spread_c": probe_res.peer_temp_spread_c,
+                "peer_humidity_spread_pct": probe_res.peer_humidity_spread_pct,
+                "restock_status": restock_status,
+                "restock_eligible": restock_eligible,
+                "in_restock_ranking": restock_eligible,
                 "sentinel_fields": list(rec.sentinel_fields),
                 "zero_variance_channels": list(welford_vec.zero_variance_channels),
                 "truncated_future_events": trunc_count,
                 "migration_notes": list(bridged.migration_notes),
             }
             frames.append(frame_dict)
+
+            if restock_eligible:
+                logits = self._build_slot_logits(rec)
+                pack_inputs.append(
+                    CabinetShelfInput(
+                        cabinet_id=rec.cabinet_id,
+                        shelf_rows=welford_vec.standardized_matrix,
+                        slot_urgency_logits=logits,
+                        probe_confidence=probe_res.confidence,
+                        temp_deviation_c=temp_dev,
+                    )
+                )
 
             if record_audit:
                 self.audit_ledger.record_frame(
@@ -297,13 +358,33 @@ class ColdVendingFeaturePipeline:
                             "source_schema_gen": bridged.source_schema_gen,
                             "resolved_temp_c": probe_res.resolved_temp_c,
                             "ood_rejected": probe_res.ood_rejected,
+                            "restock_status": restock_status,
+                            "restock_eligible": restock_eligible,
+                            "peer_estimate_trustworthy": probe_res.peer_estimate_trustworthy,
+                            "qualified_peer_count": probe_res.qualified_peer_count,
+                            "peer_temp_spread_c": probe_res.peer_temp_spread_c,
                         },
                     )
                 )
 
         packed = self.batch_packer.pack_batch(pack_inputs)
         batch_diff = self.batch_packer.max_single_vs_batch_diff(pack_inputs)
-        for idx, frame in enumerate(frames):
+        packed_index = {cid: idx for idx, cid in enumerate(packed.cabinet_ids)}
+        held_cabinet_ids: list[str] = []
+        pending_cabinet_ids: list[str] = []
+        for frame in frames:
+            idx = packed_index.get(frame["cabinet_id"])
+            if idx is None:
+                # Cabinets held out of normal ranking keep no urgency score at all, so a
+                # store dashboard can never mistake a pending-review cabinet for a target.
+                frame["restock_urgency_score"] = None
+                frame["pooled_shelf_vector"] = []
+                frame["slot_attention_weights"] = []
+                if frame["restock_status"] == "manual_inspection_pending":
+                    pending_cabinet_ids.append(frame["cabinet_id"])
+                else:
+                    held_cabinet_ids.append(frame["cabinet_id"])
+                continue
             frame["restock_urgency_score"] = packed.cabinet_urgency_scores[idx]
             frame["pooled_shelf_vector"] = list(packed.pooled_cabinet_vectors[idx])
             frame["slot_attention_weights"] = list(packed.slot_attention_weights[idx])
@@ -318,6 +399,9 @@ class ColdVendingFeaturePipeline:
             "rejected_malformed_count": len(guard_summary.rejected_malformed_records),
             "leading_zero_cabinet_count": guard_summary.leading_zero_cabinet_count,
             "batch_invariance_max_diff": batch_diff,
+            "ranking_cabinet_count": len(pack_inputs),
+            "peer_review_hold_cabinets": held_cabinet_ids,
+            "manual_inspection_pending_cabinets": pending_cabinet_ids,
             "frames": frames,
         }
 

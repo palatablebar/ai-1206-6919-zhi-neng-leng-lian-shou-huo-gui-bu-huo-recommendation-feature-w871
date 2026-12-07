@@ -124,7 +124,12 @@ def make_handler_class(pipeline: ColdVendingFeaturePipeline) -> type[BaseHTTPReq
                     events = body.get("telemetry_events") or body.get("events") or []
                     cutoff_ts = body.get("cutoff_ts")
                     record_audit = bool(body.get("record_audit", True))
-                    res = pipeline.extract_restock_frames(events, cutoff_ts, record_audit=record_audit)
+                    res = pipeline.extract_restock_frames(
+                        events,
+                        cutoff_ts,
+                        record_audit=record_audit,
+                        peer_group_overrides=body.get("peer_group_overrides"),
+                    )
                     self._send_json(HTTPStatus.OK, res)
                     return
 

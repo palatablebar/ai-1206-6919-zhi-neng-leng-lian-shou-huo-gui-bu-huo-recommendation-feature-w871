@@ -10,6 +10,11 @@
   },
   "humidity_ood_bounds_pct": [15.0, 98.0],
   "probe_zscore_ood_limit": 4.5,
+  "peer_eligibility_gate": {
+    "min_qualified_peer_count": 2,
+    "peer_temp_spread_limit_c": 2.0,
+    "peer_humidity_spread_limit_pct": 12.0
+  },
   "fallback_confidence": {
     "tier1_primary": 1.0,
     "tier2_zone_peer": 0.78,

@@ -1,0 +1,53 @@
+{
+  "cutoff_ts": "2026-12-06T12:00:00+08:00",
+  "outage_cases": [
+    {
+      "case_name": "wide_peer_temp_spread_hold",
+      "cabinet_id": "00501",
+      "store_id": "ST-0012",
+      "zone_key": "east-cbd",
+      "cabinet_model": "CV-400Pro",
+      "zone_type": "chilled_fresh_0_4c",
+      "schema_gen": "v3",
+      "event_ts": "2026-12-06T11:58:30+08:00",
+      "temp_value": -99.9,
+      "temp_unit": "C",
+      "humidity_value": 142.0,
+      "door_open_freq_hr": 9.0,
+      "shelf_slots": [
+        {"slot_id": "S01", "sku_group": "bento", "stock_qty": 2, "capacity": 12, "sales_2h": 9, "temp_delta_c": 0.4},
+        {"slot_id": "S02", "sku_group": "salad", "stock_qty": 3, "capacity": 12, "sales_2h": 6, "temp_delta_c": 0.3}
+      ]
+    },
+    {
+      "case_name": "all_peers_offline_pending_inspection",
+      "cabinet_id": "00502",
+      "store_id": "ST-9999",
+      "zone_key": "tech-park",
+      "cabinet_model": "CV-520Dual",
+      "zone_type": "bento_warm_chill_2_6c",
+      "schema_gen": "v3",
+      "event_ts": "2026-12-06T11:59:00+08:00",
+      "temp_value": 185.0,
+      "temp_unit": "C",
+      "humidity_value": "-",
+      "door_open_freq_hr": 11.0,
+      "shelf_slots": [
+        {"slot_id": "A1", "sku_group": "rice_bowl", "stock_qty": 1, "capacity": 10, "sales_2h": 7, "temp_delta_c": 0.2}
+      ]
+    }
+  ],
+  "peer_group_overrides": {
+    "east-cbd::CV-400Pro": [
+      {"cabinet_id": "00418", "temp_c": 1.6, "humidity_pct": 62.0, "online": true, "event_epoch_sec": 1796529480.0},
+      {"cabinet_id": "00420", "temp_c": 4.8, "humidity_pct": 64.0, "online": true, "event_epoch_sec": 1796529520.0},
+      {"cabinet_id": "00421", "temp_c": 2.0, "humidity_pct": 63.0, "online": true, "event_epoch_sec": 1796529540.0},
+      {"cabinet_id": "00424", "temp_c": 2.5, "humidity_pct": 64.0, "online": true, "event_epoch_sec": 1796529700.0},
+      {"cabinet_id": "00425", "temp_c": 2.3, "humidity_pct": 63.5, "online": false, "event_epoch_sec": 1796529500.0}
+    ],
+    "tech-park::CV-520Dual": [
+      {"cabinet_id": "00714", "temp_c": 3.5, "humidity_pct": 57.5, "online": false, "event_epoch_sec": 1796528000.0},
+      {"cabinet_id": "00716", "temp_c": 3.9, "humidity_pct": 59.0, "online": false, "event_epoch_sec": 1796528100.0}
+    ]
+  }
+}

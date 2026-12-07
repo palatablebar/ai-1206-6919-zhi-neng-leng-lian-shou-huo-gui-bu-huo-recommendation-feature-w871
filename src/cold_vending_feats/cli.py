@@ -76,7 +76,12 @@ def _cmd_frame(args: argparse.Namespace) -> int:
     data = load_json_file(args.input)
     cutoff = args.cutoff_ts or data.get("cutoff_ts")
     events = data.get("telemetry_events") or data.get("outage_cases") or data.get("events") or []
-    result = pipeline.extract_restock_frames(events=events, cutoff_ts=cutoff, record_audit=not args.no_audit)
+    result = pipeline.extract_restock_frames(
+        events=events,
+        cutoff_ts=cutoff,
+        record_audit=not args.no_audit,
+        peer_group_overrides=data.get("peer_group_overrides"),
+    )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 

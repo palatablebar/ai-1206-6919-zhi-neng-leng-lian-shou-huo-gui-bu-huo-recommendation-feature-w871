@@ -7,6 +7,7 @@ from typing import Any, Mapping, Sequence
 
 from .contracts import (
     OutagePolicyConfig,
+    PeerAggregate,
     PeerProbeSample,
     ProbeResolutionResult,
     StoreBaselineRecord,
@@ -27,7 +28,9 @@ class SensorOutageMux:
         self._peer_groups: dict[str, tuple[PeerProbeSample, ...]] = {
             k: tuple(v) for k, v in (peer_groups or {}).items()
         }
-        self._peer_aggregate_cache: dict[str, tuple[float, float, int]] = {}
+        # Cache key is bound to the active config_hash: a policy upgrade/rollback changes
+        # the hash, so stale peer eligibility decisions can never be served afterwards.
+        self._peer_aggregate_cache: dict[str, PeerAggregate] = {}
         self._invalidation_count = 0
 
     @classmethod
@@ -52,12 +55,15 @@ class SensorOutageMux:
         for gkey, gval in (raw_baselines.get("peer_groups") or {}).items():
             samples: list[PeerProbeSample] = []
             for p in gval.get("peers") or []:
+                raw_ts = p.get("event_epoch_sec")
                 samples.append(
                     PeerProbeSample(
                         cabinet_id=str(p["cabinet_id"]),
                         temp_c=float(p["temp_c"]),
                         humidity_pct=float(p["humidity_pct"]),
                         fresh=bool(p.get("fresh", True)),
+                        online=bool(p.get("online", True)),
+                        event_epoch_sec=None if raw_ts is None else float(raw_ts),
                     )
                 )
             peers[str(gkey)] = samples
@@ -76,12 +82,53 @@ class SensorOutageMux:
         return self._invalidation_count
 
     def invalidate_for_policy(self, new_policy: OutagePolicyConfig) -> int:
-        """Clear cached peer group averages and bind updated OOD bounds on schema switch."""
+        """Drop cached peer aggregates and re-bind OOD/dispersion limits on policy switch.
+
+        Peer qualification (online state, freshness window, OOD bounds, spread limits) is
+        always re-evaluated from the raw peer snapshots under the currently active rules.
+        """
         cleared = len(self._peer_aggregate_cache)
         self._peer_aggregate_cache.clear()
         self._policy = new_policy
         self._invalidation_count += 1
         return cleared
+
+    def replace_peer_groups(
+        self,
+        peer_groups: Mapping[str, Sequence[PeerProbeSample]],
+    ) -> int:
+        """Swap raw peer snapshots (e.g. scenario fixtures) and void cached aggregates.
+
+        Existing qualification results can never outlive the snapshot set they were built
+        from; subsequent resolutions re-judge every peer under the active policy.
+        """
+        cleared = len(self._peer_aggregate_cache)
+        self._peer_aggregate_cache.clear()
+        self._peer_groups = {k: tuple(v) for k, v in peer_groups.items()}
+        return cleared
+
+    @staticmethod
+    def parse_peer_group_overrides(
+        raw_overrides: Mapping[str, Sequence[Mapping[str, Any]]],
+    ) -> dict[str, tuple[PeerProbeSample, ...]]:
+        """Build typed peer groups from a JSON-style override mapping."""
+        groups: dict[str, tuple[PeerProbeSample, ...]] = {}
+        for group_key, rows in raw_overrides.items():
+            samples: list[PeerProbeSample] = []
+            for row in rows:
+                raw_ts = row.get("event_epoch_sec")
+                samples.append(
+                    PeerProbeSample(
+                        cabinet_id=str(row["cabinet_id"]),
+                        temp_c=float(row["temp_c"]),
+                        humidity_pct=float(row["humidity_pct"]),
+                        fresh=bool(row.get("fresh", True)),
+                        online=bool(row.get("online", True)),
+                        event_epoch_sec=None if raw_ts is None else float(raw_ts),
+                    )
+                )
+            groups[str(group_key)] = tuple(samples)
+        return groups
 
     def _is_temp_valid(
         self,
@@ -108,6 +155,34 @@ class SensorOutageMux:
             return False, "OOD_HUMIDITY_SPIKE"
         return True, None
 
+    def _is_peer_observation_eligible(
+        self,
+        peer: PeerProbeSample,
+        zone_type: str,
+        store_baseline: StoreBaselineRecord | None,
+        cutoff_epoch_sec: float,
+    ) -> tuple[bool, str | None]:
+        """Apply current-rule qualification to a single same-zone/same-model peer reading."""
+        if not peer.online:
+            return False, "PEER_OFFLINE_EXCLUDED"
+        if peer.event_epoch_sec is not None:
+            # Out-of-order arrivals: only readings at or before the cutoff remain admissible.
+            if peer.event_epoch_sec > cutoff_epoch_sec:
+                return False, "PEER_FUTURE_READING_EXCLUDED"
+            age_sec = cutoff_epoch_sec - peer.event_epoch_sec
+            if age_sec > self._policy.max_probe_staleness_sec:
+                return False, "PEER_STALE_READING_EXCLUDED"
+        elif not peer.fresh:
+            # Legacy snapshots without timestamps rely on the upstream freshness flag.
+            return False, "PEER_STALE_READING_EXCLUDED"
+        t_ok, t_reason = self._is_temp_valid(peer.temp_c, zone_type, store_baseline)
+        if not t_ok:
+            return False, t_reason
+        h_ok, h_reason = self._is_humidity_valid(peer.humidity_pct)
+        if not h_ok:
+            return False, h_reason
+        return True, None
+
     def _resolve_peer_group(
         self,
         cabinet_id: str,
@@ -115,33 +190,78 @@ class SensorOutageMux:
         cabinet_model: str,
         zone_type: str,
         store_baseline: StoreBaselineRecord | None,
-    ) -> tuple[float, float, int, bool] | None:
+        cutoff_epoch_sec: float,
+    ) -> PeerAggregate:
+        """Aggregate qualified peers; an empty pool still carries exclusion diagnostics."""
         group_key = f"{zone_key}::{cabinet_model}"
-        cache_key = f"{self._policy.config_hash}:{group_key}:{cabinet_id}"
+        cache_key = f"{self._policy.config_hash}:{group_key}:{cabinet_id}:{cutoff_epoch_sec}"
         cached = self._peer_aggregate_cache.get(cache_key)
         if cached is not None:
-            return cached[0], cached[1], cached[2], True
+            return PeerAggregate(
+                avg_temp_c=cached.avg_temp_c,
+                avg_humidity_pct=cached.avg_humidity_pct,
+                sample_count=cached.sample_count,
+                temp_spread_c=cached.temp_spread_c,
+                humidity_spread_pct=cached.humidity_spread_pct,
+                excluded_count=cached.excluded_count,
+                spread_trustworthy=cached.spread_trustworthy,
+                cache_hit=True,
+            )
 
         peers = self._peer_groups.get(group_key) or ()
         valid_temps: list[float] = []
         valid_hums: list[float] = []
+        excluded = 0
         for peer in peers:
-            if peer.cabinet_id == cabinet_id or not peer.fresh:
+            if peer.cabinet_id == cabinet_id:
+                # A cabinet can never be its own fallback peer.
+                excluded += 1
                 continue
-            t_ok, _ = self._is_temp_valid(peer.temp_c, zone_type, store_baseline)
-            h_ok, _ = self._is_humidity_valid(peer.humidity_pct)
-            if t_ok and h_ok:
-                valid_temps.append(peer.temp_c)
-                valid_hums.append(peer.humidity_pct)
+            eligible, _reason = self._is_peer_observation_eligible(
+                peer=peer,
+                zone_type=zone_type,
+                store_baseline=store_baseline,
+                cutoff_epoch_sec=cutoff_epoch_sec,
+            )
+            if not eligible:
+                excluded += 1
+                continue
+            valid_temps.append(peer.temp_c)
+            valid_hums.append(peer.humidity_pct)
+
         if not valid_temps:
-            return None
-        agg = (
-            round(sum(valid_temps) / len(valid_temps), 6),
-            round(sum(valid_hums) / len(valid_hums), 6),
-            len(valid_temps),
-        )
-        self._peer_aggregate_cache[cache_key] = agg
-        return agg[0], agg[1], agg[2], False
+            # Remember the negative result too, so repeated resolutions stay deterministic
+            # and policy invalidation remains the only way eligibility can change.
+            aggregate = PeerAggregate(
+                avg_temp_c=math.nan,
+                avg_humidity_pct=math.nan,
+                sample_count=0,
+                temp_spread_c=0.0,
+                humidity_spread_pct=0.0,
+                excluded_count=excluded,
+                spread_trustworthy=False,
+                cache_hit=False,
+            )
+        else:
+            temp_spread = round(max(valid_temps) - min(valid_temps), 6)
+            hum_spread = round(max(valid_hums) - min(valid_hums), 6)
+            enough_peers = len(valid_temps) >= max(1, self._policy.min_qualified_peer_count)
+            spread_ok = (
+                temp_spread <= self._policy.peer_temp_spread_limit_c
+                and hum_spread <= self._policy.peer_humidity_spread_limit_pct
+            )
+            aggregate = PeerAggregate(
+                avg_temp_c=round(sum(valid_temps) / len(valid_temps), 6),
+                avg_humidity_pct=round(sum(valid_hums) / len(valid_hums), 6),
+                sample_count=len(valid_temps),
+                temp_spread_c=temp_spread,
+                humidity_spread_pct=hum_spread,
+                excluded_count=excluded,
+                spread_trustworthy=bool(enough_peers and spread_ok),
+                cache_hit=False,
+            )
+        self._peer_aggregate_cache[cache_key] = aggregate
+        return aggregate
 
     def resolve_probe(
         self,
@@ -193,31 +313,51 @@ class SensorOutageMux:
                 peer_cache_hit=False,
             )
 
-        # Tier 2: Same-zone & same-model peer cabinet average
+        # Tier 2: Same-zone & same-model online peer cabinet average.
+        # Qualification (online, pre-cutoff freshness, OOD) and the dispersion gate are
+        # evaluated under the currently active policy rules.
         peer_agg = self._resolve_peer_group(
             cabinet_id=cabinet_id,
             zone_key=zone_key,
             cabinet_model=cabinet_model,
             zone_type=zone_type,
             store_baseline=store_baseline,
+            cutoff_epoch_sec=cutoff_epoch_sec,
         )
-        if peer_agg is not None:
-            peer_temp, peer_hum, peer_count, cache_hit = peer_agg
+        if peer_agg.sample_count > 0:
             reasons.append("TIER2_PEER_FALLBACK")
+            trustworthy = peer_agg.spread_trustworthy
+            if peer_agg.sample_count < max(1, self._policy.min_qualified_peer_count):
+                reasons.append("PEER_SAMPLE_INSUFFICIENT")
+            if peer_agg.temp_spread_c > self._policy.peer_temp_spread_limit_c:
+                reasons.append("PEER_TEMP_SPREAD_HIGH")
+            if peer_agg.humidity_spread_pct > self._policy.peer_humidity_spread_limit_pct:
+                reasons.append("PEER_HUMIDITY_SPREAD_HIGH")
+            if not trustworthy:
+                # The numerical estimate is retained for diagnostics, but it must not feed
+                # the normal restock ranking: acting on it could replenish the wrong cabinet.
+                reasons.append("PEER_ESTIMATE_UNTRUSTWORTHY")
             return ProbeResolutionResult(
                 cabinet_id=cabinet_id,
                 store_id=store_id,
                 config_hash=self._policy.config_hash,
-                resolved_temp_c=peer_temp,
-                resolved_humidity_pct=peer_hum,
+                resolved_temp_c=peer_agg.avg_temp_c,
+                resolved_humidity_pct=peer_agg.avg_humidity_pct,
                 fallback_tier=2,
                 tier_label="tier2_zone_peer",
-                confidence=self._policy.tier2_confidence,
+                confidence=self._policy.tier2_confidence if trustworthy else 0.0,
                 ood_rejected=ood_rejected,
                 reason_codes=tuple(dict.fromkeys(reasons)),
-                peer_sample_count=peer_count,
-                peer_cache_hit=cache_hit,
+                peer_sample_count=peer_agg.sample_count,
+                peer_cache_hit=peer_agg.cache_hit,
+                peer_temp_spread_c=peer_agg.temp_spread_c,
+                peer_humidity_spread_pct=peer_agg.humidity_spread_pct,
+                qualified_peer_count=peer_agg.sample_count,
+                excluded_peer_count=peer_agg.excluded_count,
+                peer_estimate_trustworthy=trustworthy,
             )
+
+        reasons.append("PEER_POOL_UNAVAILABLE")
 
         # Tier 3: Store quiet baseline
         if store_baseline is not None:
@@ -234,10 +374,11 @@ class SensorOutageMux:
                 ood_rejected=ood_rejected,
                 reason_codes=tuple(dict.fromkeys(reasons)),
                 peer_sample_count=0,
-                peer_cache_hit=False,
+                peer_cache_hit=peer_agg.cache_hit,
+                excluded_peer_count=peer_agg.excluded_count,
             )
 
-        # Tier 0 / Unavailable: OOD or missing across all fallback tiers
+        # Tier 0 / Unavailable: neither temperature nor humidity can be estimated.
         reasons.append("UNAVAILABLE_OOD_REJECT")
         return ProbeResolutionResult(
             cabinet_id=cabinet_id,
@@ -251,5 +392,7 @@ class SensorOutageMux:
             ood_rejected=True,
             reason_codes=tuple(dict.fromkeys(reasons)),
             peer_sample_count=0,
-            peer_cache_hit=False,
+            peer_cache_hit=peer_agg.cache_hit,
+            excluded_peer_count=peer_agg.excluded_count,
+            peer_estimate_trustworthy=False,
         )

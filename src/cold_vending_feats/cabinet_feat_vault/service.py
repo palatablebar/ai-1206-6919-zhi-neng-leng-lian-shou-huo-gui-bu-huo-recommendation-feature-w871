@@ -97,6 +97,7 @@ def build_outage_policy(policy_payload: Mapping[str, Any], config_hash: str) -> 
     bounds = {str(k): (float(v[0]), float(v[1])) for k, v in raw_bounds.items()}
     hum_bounds = policy_payload.get("humidity_ood_bounds_pct") or [15.0, 98.0]
     conf = policy_payload.get("fallback_confidence") or {}
+    peer_gate = policy_payload.get("peer_eligibility_gate") or {}
     return OutagePolicyConfig(
         config_hash=config_hash,
         max_probe_staleness_sec=float(policy_payload.get("max_probe_staleness_sec", 300.0)),
@@ -106,6 +107,11 @@ def build_outage_policy(policy_payload: Mapping[str, Any], config_hash: str) -> 
         tier1_confidence=float(conf.get("tier1_primary", 1.0)),
         tier2_confidence=float(conf.get("tier2_zone_peer", 0.78)),
         tier3_confidence=float(conf.get("tier3_store_baseline", 0.52)),
+        min_qualified_peer_count=int(peer_gate.get("min_qualified_peer_count", 2)),
+        peer_temp_spread_limit_c=float(peer_gate.get("peer_temp_spread_limit_c", 2.0)),
+        peer_humidity_spread_limit_pct=float(
+            peer_gate.get("peer_humidity_spread_limit_pct", 12.0)
+        ),
     )
 
 
